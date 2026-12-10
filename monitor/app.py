@@ -393,6 +393,12 @@ def criar_app(sistema: Sistema, hosts_extras: tuple = ()) -> FastAPI:
     def armazenamento():
         return sistema.eventos.armazenamento()
 
+    @app.post("/api/eventos/{eid}/ignorar")
+    async def ignorar_evento(eid: int):
+        """Alarme falso: a câmera passa a ignorar detecções no local desse evento."""
+        msg = await asyncio.to_thread(sistema.ignorar_evento, eid, "painel")
+        return {"mensagem": msg, "config": sistema.cfg}
+
     @app.get("/api/eventos/{eid}/imagem")
     def imagem_evento(eid: int):
         ev = sistema.eventos.obter(eid)

@@ -92,7 +92,7 @@ O painel só aceita acesso deste PC. Para ver de fora de casa, use **Tailscale**
 
 Dá para editar pelo painel ou direto no arquivo (reinicie depois de editar o arquivo).
 
-- **Horário automático** (`janelas`): no início do horário o sistema **arma sozinho** e no fim **desarma sozinho**. O botão manual vale a qualquer momento, até a próxima virada de horário (ex.: desarmar às 23:00 ao chegar em casa; às 06:00 ele já estaria desarmado de qualquer forma). Ao iniciar o programa, ele começa armado se estiver dentro do horário. `dias` aceita `seg ter qua qui sex sab dom`; janela que cruza a meia-noite pertence ao dia em que começa; `inicio == fim` = dia inteiro.
+- **Horário automático** (`janelas`): no início do horário o sistema **arma sozinho** e no fim **desarma sozinho**. O botão manual vale a qualquer momento, até a próxima virada de horário, inclusive se o PC ou o Vigia reiniciar (ex.: desarmar às 23:00 ao chegar em casa; às 06:00 ele já estaria desarmado de qualquer forma). Ao iniciar o programa, ele começa armado se estiver dentro do horário. `dias` aceita `seg ter qua qui sex sab dom`; janela que cruza a meia-noite pertence ao dia em que começa; `inicio == fim` = dia inteiro.
 - **Zonas**: polígonos com coordenadas de 0 a 1. Uma pessoa conta se os pés (a base da caixa) estiverem dentro de alguma zona.
 - **Anti-falso-positivo**: só alerta se houver pessoa em `k` dos últimos `n` frames analisados.
 - **Intervalo entre alertas** (`cooldown_s`): no máximo 1 alerta por câmera nesse intervalo.
@@ -100,6 +100,9 @@ Dá para editar pelo painel ou direto no arquivo (reinicie depois de editar o ar
 - **Filtro de movimento** (`filtro_movimento`, `movimento_min`): o YOLO só roda quando pelo menos `movimento_min`% da imagem muda. Mesmo sem movimento, analisa a cada 15 s, e continua analisando enquanto houver pessoa recente. Isso reduziu a CPU de ~57% para ~13% com 4 câmeras. Para calibrar, veja a coluna "Movimento" na aba Status: com a cena parada, o valor deve ficar abaixo do limite.
 - **Filtro de animais** (`filtro_animal`, `limite_animal`): cada "pessoa" detectada passa por um classificador (ImageNet) que estima a chance de ser um animal; acima do limite (padrão 0,6) ela é descartada e aparece no painel como "animal". Em testes com vídeos reais, cachorros ficaram entre 0,70 e 0,96 e pessoas entre 0,00 e 0,07 (mediana).
 - **Pets**: cachorros e gatos nunca geram alerta. O detector também os reconhece (caixa azul no painel) e descarta uma "pessoa" que esteja na mesma posição de um pet com confiança parecida, o engano típico de um cachorro em pé no infravermelho. A coluna "Pets confundidos" na aba Status conta esses descartes.
+- **Alarme falso que se repete no mesmo lugar** (`ignorar` de cada câmera): roupa pendurada, sacola, um tufo de folhas ou a quina de uma parede que o detector confunde com gente costumam disparar noite após noite **no mesmo ponto e com o mesmo tamanho**. Toque em **🚫 Alarme falso: ignorar este local** na foto do alerta no Telegram (ou no evento, no painel) e a câmera passa a ignorar detecções ali. Só cai fora o que tiver lugar e tamanho parecidos (IoU ≥ 0,5): uma pessoa parada no mesmo ponto tem caixa bem maior e continua valendo. Os locais aparecem pontilhados em vermelho no editor de zonas, onde dá para remover cada um.
+- **Objetos parados** (`filtro_parado`): descarta uma "pessoa" cuja área não mudou desde a análise anterior. Ajuda pouco à noite: o ruído da compressão do gravador faz um objeto parado "mudar" quase tanto quanto uma pessoa se mexendo (medido ao vivo), por isso o recurso principal contra objetos é o "ignorar este local".
+- **Câmera da rua** (`acao` de cada câmera, em Configuração → câmera → "Quando detectar uma pessoa"): `sirene` (padrão: sirene + alerta), `alerta` (só Telegram), `silencioso` (Telegram sem som de notificação, sem sirene) ou `registro` (só grava o evento). Para câmeras que veem a rua ou a calçada, use `silencioso`: quem passa na rua não é invasão.
 - **Threads do detector**: variável `DETECCAO_THREADS` no `.env` (padrão 4).
 - **Câmera nova**: use **🔍 Procurar câmeras** no painel (ou "+ Adicionar câmera" informando o canal).
 - **Outras marcas** (`dvr.url_template`): além de `{user} {password} {host} {port} {channel} {subtype}`, aceita `{stream}` (= subtype + 1, usado pela Hikvision). O endereço é sempre o `{host}` do `.env`.
@@ -121,7 +124,7 @@ As fotos do `/ver` vão só para quem pediu. Quando alguém arma ou desarma pelo
 
 ## Sirene pelo PC
 
-Quando uma pessoa **continua na zona** por alguns segundos (com o sistema armado), o Vigia toca uma **sirene + aviso de voz** ("Atenção! Esta área é monitorada…") nas **caixas de som do PC**, em loop.
+Quando uma pessoa **continua na zona** por alguns segundos (com o sistema armado), numa câmera configurada para tocar a sirene (`acao: sirene`, o padrão), o Vigia toca uma **sirene + aviso de voz** ("Atenção! Esta área é monitorada…") nas **caixas de som do PC**, em loop.
 
 - Configure em **Configuração → Sirene**: ligar/desligar, atraso (`atraso_s`, padrão 5 s) e duração máxima (`duracao_s`, padrão 60 s). O botão **Testar sirene** toca 3 s nas caixas do PC.
 - **Som** (`som`): alarme residencial (padrão), alarme contínuo, sirene de polícia, sirene de emergência, sintetizada, ou **o seu próprio arquivo** (MP3, WAV, M4A ou OGG, até 60 s), enviado pelo botão **Enviar meu arquivo**. Dá para gravar um aviso com a sua voz no celular e usar como sirene. **▶ Ouvir aqui** toca uma prévia no navegador.
