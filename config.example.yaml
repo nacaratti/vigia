@@ -36,6 +36,7 @@ deteccao:
   movimento_min: 0.3
   filtro_animal: true
   limite_animal: 0.6
+  filtro_parado: true      # descarta "pessoas" que não se mexem nada (sacola pendurada, vaso)
 
 cameras:
   # Descubra os canais com vídeo rodando scripts/testar_rtsp.py
@@ -43,6 +44,11 @@ cameras:
     nome: Câmera 1
     canal: 1
     ativo: true
+    # Ao detectar uma pessoa: sirene (sirene + alerta), alerta (sem sirene),
+    # silencioso (alerta sem som, sem sirene: bom para câmeras que veem a rua) ou registro (só grava).
+    acao: sirene
+    # Locais de alarme falso (marcados pelo botão "Alarme falso" no Telegram/painel): [x1, y1, x2, y2] de 0 a 1
+    ignorar: []
     # Horário em que o sistema arma sozinho (e desarma no fim).
     # Dias: seg ter qua qui sex sab dom. inicio == fim = dia inteiro.
     janelas:

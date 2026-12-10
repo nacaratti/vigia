@@ -1,4 +1,5 @@
 """Registro de eventos em SQLite."""
+import json
 import sqlite3
 import threading
 from datetime import datetime
@@ -33,14 +34,17 @@ class Eventos:
             if "video" not in colunas:  # bancos criados antes da gravação de vídeo
                 self._db.execute("ALTER TABLE eventos ADD COLUMN video TEXT")
                 self._db.commit()
+            if "caixa" not in colunas:  # posição da pessoa que gerou o evento (frações, JSON)
+                self._db.execute("ALTER TABLE eventos ADD COLUMN caixa TEXT")
+                self._db.commit()
 
-    def registrar(self, camera_id, camera_nome, pessoas, confianca, imagem, alerta="pendente") -> int:
+    def registrar(self, camera_id, camera_nome, pessoas, confianca, imagem, alerta="pendente", caixa=None) -> int:
         with self._lock, self._db:
             cur = self._db.execute(
-                "INSERT INTO eventos (ts, camera_id, camera_nome, pessoas, confianca, imagem, alerta)"
-                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO eventos (ts, camera_id, camera_nome, pessoas, confianca, imagem, alerta, caixa)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (datetime.now().isoformat(timespec="seconds"), camera_id, camera_nome,
-                 pessoas, round(confianca, 3), imagem, alerta),
+                 pessoas, round(confianca, 3), imagem, alerta, json.dumps(caixa) if caixa else None),
             )
             return cur.lastrowid
 

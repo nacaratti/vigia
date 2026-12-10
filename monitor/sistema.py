@@ -11,7 +11,8 @@ import numpy as np
 
 from . import captura, config as cfgmod
 from .captura import Fonte, verificar_credenciais
-from .deteccao import Detector, desenhar, separar_por_zona
+from .deteccao import (LIMITE_PARADO, PARADO_MAX_S, Detector, _iou, desenhar, movimento_na_caixa,
+                       no_local_ignorado, separar_por_zona)
 from .eventos import Eventos
 from .gravacao import Gravador
 from .horarios import em_janela
@@ -73,6 +74,11 @@ class MonitorCamera(threading.Thread):
         self.gravador = Gravador(self)
         self._presenca_inicio = 0.0   # 1ª análise com pessoa na zona nesta presença
         self._sirene_disparada = False
+        self._anterior = (None, 0.0)  # (frame, ts) da análise anterior, para ver se a "pessoa" se mexeu
+        self._em_movimento: list = []  # (caixa, ts) de pessoas confirmadas se mexendo há pouco
+        self.parados = 0               # "pessoas" descartadas por serem objetos parados
+        self.ignoradas = 0             # detecções em locais marcados como alarme falso
+        self._ultimo_log_parado = 0.0
 
     def parar(self):
         self._parar.set()
@@ -137,7 +143,18 @@ class MonitorCamera(threading.Thread):
 
             h, w = frame.shape[:2]
             dentro, fora = separar_por_zona(todas, self.cam["zonas"], w, h)
-            self.ultimas = (dentro, fora, time.time(), pets)
+            rejeitadas = []
+            if self.cam.get("ignorar") and dentro:
+                ign = [p for p in dentro if no_local_ignorado(p, self.cam["ignorar"], w, h)]
+                if ign:
+                    self.ignoradas += len(ign)
+                    dentro = [p for p in dentro if p not in ign]
+                    rejeitadas = [(*p[:5], "ignorado") for p in ign]
+            if det["filtro_parado"] and dentro:
+                dentro, parados = self._sem_parados(frame, dentro, det)
+                rejeitadas += parados
+            self._anterior = (frame, agora)
+            self.ultimas = (dentro, fora, time.time(), pets + rejeitadas)  # descartes aparecem em cinza
             if descartadas:
                 self.descartadas_pet += descartadas
                 self.log.info("Descartada 'pessoa' que era %s", ", ".join(p[5] for p in pets))
@@ -149,14 +166,46 @@ class MonitorCamera(threading.Thread):
 
             # Um evento por presença: só abre outro depois de `ausencia_s` sem ninguém.
             if not self.em_evento and sum(self.historico) >= det["k"]:
-                self._disparar(frame, dentro, fora, pets, det)
+                self._disparar(frame, dentro, fora, pets + rejeitadas, det)
 
             # Sirene: pessoa continua na zona por `atraso_s` segundos dentro do evento.
             sir = self.sistema.cfg["sirene"]
-            if (sir["ativo"] and self.em_evento and dentro and not self._sirene_disparada
+            if (sir["ativo"] and self.cam["acao"] == "sirene" and self.em_evento and dentro and not self._sirene_disparada
                     and time.time() - self._presenca_inicio >= sir["atraso_s"]):
                 self._sirene_disparada = True
                 self.sistema.sirene.disparar(sir["duracao_s"], f"{len(dentro)} pessoa(s) em {self.cam['nome']}")
+
+    def _sem_parados(self, frame, dentro, det) -> tuple[list, list]:
+        """Descarta "pessoas" que são objetos parados (sacola pendurada, vaso): (pessoas, descartadas).
+
+        A área da caixa não mudou desde a análise anterior. Quem chega sempre chega se mexendo;
+        depois disso pode ficar parado por até `ausencia_s` desde o último movimento. Só movimento
+        medido renova essa memória, para um objeto encostado onde alguém passou não se passar por
+        pessoa para sempre. Sem análise anterior para comparar, na dúvida vale (alerta).
+        """
+        agora = time.time()
+        anterior, ts_ant = self._anterior
+        recente = anterior is not None and agora - ts_ant <= PARADO_MAX_S
+        self._em_movimento = [(b, t) for b, t in self._em_movimento if agora - t < det["ausencia_s"]]
+        ok, nao = [], []
+        for p in dentro:
+            conhecida = any(_iou(p, b) >= 0.3 for b, _ in self._em_movimento)
+            mov = movimento_na_caixa(frame, anterior, p) if recente else None  # None: sem como comparar
+            if mov is not None and mov < LIMITE_PARADO:
+                if conhecida:
+                    ok.append(p)  # pessoa que já se mexeu e agora parou: vale, mas não renova a memória
+                else:
+                    nao.append((*p[:5], "objeto parado"))
+            else:
+                ok.append(p)  # na dúvida (sem análise anterior), vale; mas só movimento medido entra na memória
+                if mov is not None:
+                    self._em_movimento.append((p[:4], agora))
+        if nao:
+            self.parados += len(nao)
+            if agora - self._ultimo_log_parado > 300:  # sem encher o log com o mesmo objeto
+                self._ultimo_log_parado = agora
+                self.log.info("Descartado(s) por estar(em) parado(s): %s", ", ".join(f"{r[4]:.0%}" for r in nao))
+        return ok, nao
 
     def _disparar(self, frame, dentro, fora, pets, det):
         self.em_evento = True
@@ -169,20 +218,25 @@ class MonitorCamera(threading.Thread):
         conf = max(d[4] for d in dentro)
         rel = arquivo.relative_to(cfgmod.RAIZ).as_posix()
         ev = self.sistema.eventos
-        eid = ev.registrar(self.cam["id"], self.cam["nome"], len(dentro), conf, rel)
+        h, w = frame.shape[:2]
+        p = max(dentro, key=lambda d: d[4])  # a detecção principal, para "ignorar este local"
+        caixa = [round(p[0] / w, 4), round(p[1] / h, 4), round(p[2] / w, 4), round(p[3] / h, 4)]
+        eid = ev.registrar(self.cam["id"], self.cam["nome"], len(dentro), conf, rel, caixa=caixa)
         if self.sistema.cfg["gravacao"]["ativo"]:
             self.gravador.iniciar(eid, arquivo.with_suffix(".mp4"))
+        acao = self.cam["acao"]
         legenda = (
-            f"🚨 {len(dentro)} pessoa(s) em {self.cam['nome']}\n"
+            f"{'🚨' if acao == 'sirene' else '👀'} {len(dentro)} pessoa(s) em {self.cam['nome']}\n"
             f"{agora.strftime('%d/%m/%Y %H:%M:%S')} · confiança {conf:.0%}"
         )
-        if not self.sistema.cfg["alertas"]["telegram"]:
+        if not self.sistema.cfg["alertas"]["telegram"] or acao == "registro":
             status = "desativado"
         elif time.time() - self.ultimo_alerta < det["cooldown_s"]:
             status = "intervalo"  # evento registrado, mas sem nova mensagem tão cedo
         else:
             self.ultimo_alerta = time.time()
-            status = self.sistema.telegram.enviar_foto(eid, legenda, arquivo)
+            status = self.sistema.telegram.enviar_foto(eid, legenda, arquivo, silencioso=acao == "silencioso",
+                                                       botoes=[("🚫 Alarme falso: ignorar este local", f"ignorar {eid}")])
         if status != "pendente":
             ev.atualizar_alerta(eid, status)
         self.log.info("ALERTA: %s pessoa(s), confiança %.2f, evento #%s (telegram: %s)", len(dentro), conf, eid, status)
@@ -218,7 +272,7 @@ class Sistema:
         cfg = cfgmod.copia(cfg)
         cfg["cameras"] = [{
             "id": "teste", "nome": f"Vídeo de teste ({Path(self.video_teste).name})",
-            "fonte": str(Path(self.video_teste).resolve()), "ativo": True,
+            "fonte": str(Path(self.video_teste).resolve()), "ativo": True, "acao": "sirene",
             "janelas": [{"dias": cfgmod.DIAS, "inicio": "00:00", "fim": "00:00"}], "zonas": [],
         }]
         return cfg
@@ -248,6 +302,7 @@ class Sistema:
             return
         comandos = {"armar": self._tg_armar, "desarmar": self._tg_desarmar, "status": self._tg_status,
                     "parar": self._tg_parar, "parar_sirene": self._tg_parar, "ver": self._tg_ver,
+                    "ignorar": self._tg_ignorar,
                     "menu": self._tg_menu, "start": self._tg_menu, "ajuda": self._tg_menu, "help": self._tg_menu}
         self.telegram.escutar(comandos)
         self.telegram.registrar_comandos([("armar", "Armar o alarme agora"), ("desarmar", "Desarmar o alarme"),
@@ -317,6 +372,13 @@ class Sistema:
         self.telegram.enviar_aviso(f"🔓 Alarme DESARMADO por {nome}.", excluir=chat_id)
         return "🔓 Desarmado. Nenhum evento, alerta ou sirene até armar de novo.", self.BOTOES_MENU
 
+    def _tg_ignorar(self, quem: str, chat_id: str, arg: str = ""):
+        if not arg.isdigit():
+            return "Use o botão \"Alarme falso\" na foto do alerta."
+        msg = self.ignorar_evento(int(arg), quem)
+        self.telegram.enviar_aviso(f"🚫 {msg} (marcado por {self._nome(quem)})", excluir=chat_id)
+        return msg
+
     def _tg_parar(self, quem: str, chat_id: str, arg: str = ""):
         if not self.sirene.tocando:
             return "A sirene não está tocando."
@@ -363,22 +425,55 @@ class Sistema:
         elif quem.startswith("Telegram"):
             self.telegram.enviar_aviso(f"🔕 Sirene desligada por {quem.removeprefix('Telegram (').rstrip(')')}.")
 
-    def definir_armado(self, armado: bool, origem: str):
+    def definir_armado(self, armado: bool, origem: str, desde: float | None = None):
         if armado != self.armado or origem != self.armado_origem:
-            self.armado, self.armado_origem, self.armado_desde = armado, origem, time.time()
+            self.armado, self.armado_origem, self.armado_desde = armado, origem, desde or time.time()
             log.info("%s (%s)", "ARMADO" if armado else "DESARMADO", origem)
+            if not self.modo_teste:
+                self._salvar_estado()
         if not armado:
             self.sirene.parar(quem="desarmado")
 
-    def no_horario(self) -> bool:
-        """Alguma câmera armável está no horário automático agora?"""
-        return any(c["ativo"] and em_janela(c["janelas"]) for c in self.cfg["cameras"])
+    def no_horario(self, quando: datetime | None = None) -> bool:
+        """Alguma câmera armável está no horário automático agora (ou em `quando`)?"""
+        return any(c["ativo"] and em_janela(c["janelas"], quando) for c in self.cfg["cameras"])
+
+    ARQ_ESTADO = cfgmod.RAIZ / "data" / "armado.json"
+
+    def _salvar_estado(self):
+        import json
+        try:
+            self.ARQ_ESTADO.write_text(json.dumps({"armado": self.armado, "origem": self.armado_origem,
+                                                   "desde": self.armado_desde}), encoding="utf-8")
+        except OSError:
+            log.warning("Não foi possível salvar o estado de armado")
+
+    def _estado_salvo(self) -> dict | None:
+        """Armado/desarmado MANUAL de antes de reiniciar, se o horário automático não virou desde então
+        (a mesma regra de quando o sistema fica ligado: o manual vale até a próxima virada)."""
+        import json
+        try:
+            e = json.loads(self.ARQ_ESTADO.read_text(encoding="utf-8"))
+            armado, origem, desde = bool(e["armado"]), str(e["origem"]), float(e["desde"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        agora = time.time()
+        if origem == "horário automático" or not 0 <= agora - desde <= 24 * 3600:
+            return None
+        inicio = self.no_horario(datetime.fromtimestamp(desde))
+        for t in range(int(desde), int(agora) + 1, 60):  # minuto a minuto: houve virada?
+            if self.no_horario(datetime.fromtimestamp(t)) != inicio:
+                return None
+        return {"armado": armado, "origem": origem, "desde": desde}
 
     def _agendador(self):
         """Arma no início do horário e desarma no fim. O botão manual vale até a próxima virada."""
         anterior = self.no_horario()
         if self.ignorar_horario:
             self.definir_armado(True, "manual, ao iniciar")
+        elif (salvo := self._estado_salvo()) is not None:  # reinício: mantém o armar/desarmar manual
+            origem = salvo["origem"].replace(", mantido após reiniciar", "")
+            self.definir_armado(salvo["armado"], origem + ", mantido após reiniciar", salvo["desde"])
         else:  # ao ligar o PC no meio da noite, já começa armado
             self.definir_armado(anterior, "horário automático")
         while not self._parar_agendador.wait(15):
@@ -447,6 +542,57 @@ class Sistema:
         self.sirene.configurar(novo["sirene"]["som"], novo["sirene"]["voz"])
         log.info("Configuração atualizada pelo painel")
         return novo
+
+    def caixa_do_evento(self, ev: dict) -> list | None:
+        """Caixa da detecção principal do evento (frações). Eventos antigos não guardavam:
+        roda o detector no vídeo, no instante da detecção (logo após a pré-gravação)."""
+        import json
+        if ev.get("caixa"):
+            return json.loads(ev["caixa"])
+        cam = self.camera(ev["camera_id"])
+        video = cfgmod.RAIZ / ev["video"] if ev.get("video") else None
+        if not cam or not video or not video.exists() or self.detector is None:
+            return None
+        det = cfgmod.deteccao_efetiva(self.cfg, cam)
+        cap = cv2.VideoCapture(str(video))
+        fps = cap.get(cv2.CAP_PROP_FPS) or 15
+        melhor = None
+        for t in np.arange(max(0.0, self.cfg["gravacao"]["pre_s"] - 2.0), self.cfg["gravacao"]["pre_s"] + 5.0, 0.5):
+            cap.set(cv2.CAP_PROP_POS_FRAMES, int(t * fps))
+            ok, fr = cap.read()
+            if not ok:
+                break
+            todas, _, _ = self.detector.detectar(fr, min(det["confianca"], 0.4), det["imgsz"])
+            dentro, _ = separar_por_zona(todas, cam["zonas"], fr.shape[1], fr.shape[0])
+            for p in dentro:
+                if melhor is None or p[4] > melhor[0][4]:
+                    melhor = (p, fr.shape[1], fr.shape[0])
+        cap.release()
+        if melhor is None:
+            return None
+        p, w, h = melhor
+        return [round(p[0] / w, 4), round(p[1] / h, 4), round(p[2] / w, 4), round(p[3] / h, 4)]
+
+    def ignorar_evento(self, eid: int, origem: str) -> str:
+        """Marca o local do evento como alarme falso: a câmera passa a ignorar detecções ali."""
+        ev = self.eventos.obter(eid)
+        if not ev:
+            return "Evento não encontrado."
+        cam = self.camera(ev["camera_id"])
+        if not cam or self.modo_teste:
+            return "Não dá para ignorar locais desta câmera."
+        caixa = self.caixa_do_evento(ev)
+        if not caixa:
+            return "Não consegui localizar o objeto deste alerta (o vídeo não está mais disponível)."
+        if any(_iou(caixa, b) >= 0.5 for b in cam.get("ignorar", [])):
+            return f"Esse local da {cam['nome']} já estava sendo ignorado."
+        novo = cfgmod.copia(self.cfg)
+        for c in novo["cameras"]:
+            if c["id"] == cam["id"]:
+                c.setdefault("ignorar", []).append(caixa)
+        self.aplicar_config(novo)
+        log.info("Local ignorado em %s (evento #%s, %s): %s", cam["nome"], eid, origem, caixa)
+        return f"Ok: a {cam['nome']} vai ignorar esse objeto naquele ponto. Uma pessoa ali continua sendo detectada."
 
     def definir_camera_ativa(self, cid: str, ativo: bool) -> dict:
         """Arma/desarma uma câmera (fica salvo no config.yaml)."""
@@ -535,6 +681,10 @@ class Sistema:
         todas, pets, _ = self.detector.detectar(
             frame, det["confianca"], det["imgsz"], det["limite_animal"] if det["filtro_animal"] else None)
         dentro, fora = separar_por_zona(todas, cam["zonas"], frame.shape[1], frame.shape[0])
+        if cam.get("ignorar"):
+            ign = [p for p in dentro if no_local_ignorado(p, cam["ignorar"], frame.shape[1], frame.shape[0])]
+            dentro = [p for p in dentro if p not in ign]
+            pets = pets + [(*p[:5], "ignorado") for p in ign]
         return desenhar(frame, dentro, fora, cam["zonas"], pets), dentro, fora
 
     def status(self) -> dict:
@@ -558,6 +708,8 @@ class Sistema:
                 "pessoas_agora": len(dentro) if time.time() - ts_det < 3 else 0,
                 "pets_agora": len(pets) if time.time() - ts_det < 3 else 0,
                 "descartadas_pet": m.descartadas_pet,
+                "parados": m.parados,
+                "ignoradas": m.ignoradas,
                 "historico": f"{sum(m.historico)}/{det['k']} de {det['n']}",
                 "inferencias": m.inferencias, "ms_inferencia": round(m.ms_inferencia),
                 "puladas": m.puladas, "movimento_pct": round(m.movimento_pct, 2),

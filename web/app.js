@@ -2,6 +2,12 @@
 
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const ACOES_CAMERA = {
+  sirene: "Tocar a sirene e avisar no Telegram (área interna)",
+  alerta: "Só avisar no Telegram, sem sirene",
+  silencioso: "Aviso silencioso no Telegram, sem sirene (câmera da rua)",
+  registro: "Só registrar o evento (sem aviso e sem sirene)",
+};
 const NOMES_DIAS = { seg: "Seg", ter: "Ter", qua: "Qua", qui: "Qui", sex: "Sex", sab: "Sáb", dom: "Dom" };
 
 const estado = {
@@ -330,6 +336,19 @@ function atualizarBarraSelecao() {
   $("#sel-apagar-eventos").disabled = !ids.length;
 }
 
+async function ignorarLocal(ev) {
+  if (!confirm("Marcar como alarme falso?\n\nA câmera passa a ignorar esse objeto naquele ponto (mesmo lugar e mesmo tamanho). "
+    + "Uma pessoa ali continua sendo detectada. Dá para desfazer em Configuração → câmera → Locais ignorados.")) return;
+  try {
+    const r = await (await api(`/api/eventos/${ev.id}/ignorar`, { method: "POST" })).json();
+    if (!sujo()) aplicarConfig(r.config);
+    else { estado.config = r.config; }
+    toast(r.mensagem);
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
 async function apagar(ids, tipo) {
   const evs = estado.eventosCarregados.filter((e) => ids.includes(e.id));
   const n = tipo === "video" ? evs.filter((e) => e.video).length : ids.length;
@@ -404,6 +423,10 @@ function renderCamera(cam, ro) {
     el("label", { class: "toggle", style: "align-self:end;padding-bottom:6px" },
       el("input", { type: "checkbox", checked: cam.ativo, disabled: ro, onchange: (e) => alterar(() => { cam.ativo = e.target.checked; renderConfig(); }) }),
       "Monitorar esta câmera"),
+    el("label", { style: "flex-basis:100%" }, "Quando detectar uma pessoa",
+      el("select", { disabled: ro, onchange: (e) => alterar(() => (cam.acao = e.target.value)) },
+        Object.entries(ACOES_CAMERA).map(([v, t]) => el("option", { value: v, selected: (cam.acao || "sirene") === v }, t))),
+      el("span", { class: "dica" }, "Câmera que vê a rua ou a calçada: use \"alerta silencioso\". Quem passa na rua não é invasão, então a sirene não toca e a mensagem chega sem som.")),
   );
 
   // janelas de horário
@@ -446,6 +469,12 @@ function renderCamera(cam, ro) {
     };
     cam.zonas.forEach((z) => poli(z, true, "#f2a93b"));
     poli(estado.zonaNova, false, "#5aa9ff");
+    (cam.ignorar || []).forEach(([x1, y1, x2, y2], k) => {
+      ctx.setLineDash([4, 3]); ctx.strokeStyle = "#ff5c5c"; ctx.lineWidth = 2;
+      ctx.strokeRect(x1 * w, y1 * h, (x2 - x1) * w, (y2 - y1) * h);
+      ctx.setLineDash([]); ctx.fillStyle = "#ff5c5c"; ctx.font = "bold 12px system-ui";
+      ctx.fillText(String(k + 1), x1 * w + 2, y1 * h - 4);
+    });
   };
   img.addEventListener("load", desenharZonas);
   img.addEventListener("error", () => editor.replaceChildren(el("p", { class: "dica", style: "padding:20px;line-height:1.4" }, "Sem imagem desta câmera ainda. As zonas podem ser desenhadas quando ela estiver conectada.")));
@@ -480,6 +509,11 @@ function renderCamera(cam, ro) {
     el("p", { class: "dica" }, "Clique na imagem para marcar os cantos da área que importa (ex.: quintal, portão) e depois em “Concluir zona”. Só contam pessoas cujos pés estejam dentro de alguma zona; quem passa na calçada fica de fora."),
     barraZona,
     editor,
+    (cam.ignorar || []).length ? el("div", {},
+      el("h3", {}, "Locais ignorados (alarmes falsos)"),
+      el("p", { class: "dica" }, "Pontilhados em vermelho na imagem. Só são ignoradas detecções nesse ponto e com tamanho parecido; uma pessoa ali continua valendo. Marque novos pelo botão “Alarme falso” no alerta do Telegram ou no evento."),
+      el("div", { class: "barra-zona" }, cam.ignorar.map((_, k) => ro ? null
+        : el("button", { class: "btn pequeno", onclick: () => alterar(() => { cam.ignorar.splice(k, 1); renderConfig(); }) }, `Remover local ${k + 1}`)))) : null,
     ro ? null : el("div", { style: "margin-top:18px" },
       el("button", { class: "btn pequeno perigo", onclick: () => {
         if (!confirm(`Remover a câmera "${cam.nome}" da configuração? (os eventos já registrados continuam salvos)`)) return;
@@ -507,6 +541,9 @@ function renderDeteccao(ro) {
     el("label", { class: "toggle", style: "align-self:center" },
       el("input", { type: "checkbox", checked: d.filtro_animal, onchange: (e) => set("filtro_animal")(e.target.checked) }),
       "Filtrar animais (cachorros/gatos confundidos com pessoa)"),
+    el("label", { class: "toggle", style: "align-self:center" },
+      el("input", { type: "checkbox", checked: d.filtro_parado, onchange: (e) => set("filtro_parado")(e.target.checked) }),
+      "Ignorar objetos parados confundidos com pessoa (sacola pendurada, vaso)"),
     campoNumero("Limite do filtro de animais", d.limite_animal, set("limite_animal"), { min: 0.1, max: 0.99, step: 0.05, dica: "Descarta a pessoa se a chance de ser animal passar disso. Menor = filtra mais (risco de ignorar pessoas)." }),
     campoNumero("Movimento mínimo (%)", d.movimento_min, set("movimento_min"), { min: 0.01, max: 50, step: 0.1, dica: "Parte da imagem que precisa mudar. Veja a coluna Movimento na aba Status para calibrar." }),
   ];
@@ -862,7 +899,7 @@ function renderStatus() {
     cartao("Telegram", !estado.config.alertas.telegram ? "Desligado" : tg.ativo ? "Ativo" : tg.configurado ? "Desligado" : "Não configurado",
       tg.erro ? `último erro: ${tg.erro}` : `${tg.enviados} alerta(s) enviado(s) nesta sessão`, el("span", { class: "acoes-cartao" }, tg.configurado ? btnTg : null, btnCfgTg)),
   );
-  const cab = el("tr", {}, ["Câmera", "Conexão", "FPS", "Resolução", "Vigilância", "Movimento", "Análises (evitadas)", "Detecção K/N", "Pets confundidos", "Inferência", "Próx. mensagem", "Hoje", "Reconexões"].map((t) => el("th", {}, t)));
+  const cab = el("tr", {}, ["Câmera", "Conexão", "FPS", "Resolução", "Vigilância", "Movimento", "Análises (evitadas)", "Detecção K/N", "Pets confundidos", "Objetos parados", "Locais ignorados", "Inferência", "Próx. mensagem", "Hoje", "Reconexões"].map((t) => el("th", {}, t)));
   const linhas = st.cameras.map((c) => el("tr", {},
     el("td", {}, c.nome),
     el("td", {}, el("span", { class: "pilula " + (c.conectado ? "ok" : "off") }, c.conectado ? "conectada" : "offline"), c.erro ? el("span", { class: "sutil" }, ` ${c.erro}`) : null),
@@ -873,6 +910,8 @@ function renderStatus() {
     el("td", { class: "mono" }, `${c.inferencias} (${c.puladas})`),
     el("td", { class: "mono" }, c.historico),
     el("td", { class: "mono" }, c.descartadas_pet),
+    el("td", { class: "mono" }, c.parados ?? 0),
+    el("td", { class: "mono" }, c.ignoradas ?? 0),
     el("td", { class: "mono" }, c.inferencias ? `${c.ms_inferencia} ms` : "—"),
     el("td", { class: "mono" }, c.cooldown_restante_s ? `${c.cooldown_restante_s}s` : "livre"),
     el("td", { class: "mono" }, c.eventos_hoje),
@@ -987,6 +1026,7 @@ async function iniciar() {
   });
   $("#sel-apagar-videos").addEventListener("click", async () => { if (await apagar([...estado.selecionados], "video")) modoSelecao(false); });
   $("#sel-apagar-eventos").addEventListener("click", async () => { if (await apagar([...estado.selecionados], "evento")) modoSelecao(false); });
+  $("#visor-ignorar").addEventListener("click", () => ignorarLocal(estado.eventoAberto));
   $("#visor-apagar-video").addEventListener("click", async () => {
     if (await apagar([estado.eventoAberto.id], "video")) $("#visor").close();
   });

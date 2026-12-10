@@ -31,6 +31,14 @@ MARGEM_PET = 0.15      # "pessoa" é descartada se o pet tiver confiança >= a d
 MODELO_ANIMAL = "yolo11s-cls.pt"
 CLASSES_ANIMAIS = 398
 
+# Objeto parado: "pessoa" cuja área não mudou nada desde a análise anterior (sacola
+# pendurada, vaso). Diferença média (% do brilho) medida quadro a quadro nos vídeos da casa:
+# pessoas 2,4-50 (só 2 de 106 quadros abaixo de 3, de alguém sentado já confirmado);
+# sacolas e vaso 0,3-2,2 (44 de 47 abaixo de 3). Só isso se mostrou seguro: conferir a
+# aparência com modelos maiores rejeitava gente sentada, atrás de grade ou vista de cima.
+LIMITE_PARADO = 3.0
+PARADO_MAX_S = 20  # só compara com uma análise anterior recente
+
 
 def _iou(a, b) -> float:
     ix1, iy1, ix2, iy2 = max(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]), min(a[3], b[3])
@@ -110,6 +118,26 @@ class Detector:
         return validas, pets, len(pessoas) - len(validas)
 
 
+# Locais ignorados (alarme falso marcado pelo usuário): só caem fora as detecções no mesmo
+# lugar E com tamanho parecido (IoU >= 0,5 implica áreas na proporção de 1:2 no máximo).
+# Uma pessoa parada ali tem caixa bem maior que a da roupa/folha/sacola e continua valendo.
+IOU_IGNORAR = 0.5
+
+
+def no_local_ignorado(p, locais, w, h) -> bool:
+    return any(_iou(p, (x1 * w, y1 * h, x2 * w, y2 * h)) >= IOU_IGNORAR for x1, y1, x2, y2 in locais)
+
+
+def movimento_na_caixa(frame, anterior, p) -> float | None:
+    """Quanto a área da caixa mudou entre `anterior` e `frame` (% do brilho médio); None se não dá para comparar."""
+    x1, y1, x2, y2 = (max(0, int(v)) for v in p[:4])
+    if anterior is None or frame.shape != anterior.shape or x2 <= x1 or y2 <= y1:
+        return None
+    a = cv2.cvtColor(frame[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY).astype(np.float32)
+    b = cv2.cvtColor(anterior[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY).astype(np.float32)
+    return float(np.mean(np.abs(a - b)) / (np.mean(a) + 1) * 100)
+
+
 def _poligono_px(zona, w, h):
     return np.array([[x * w, y * h] for x, y in zona], dtype=np.float32)
 
@@ -139,7 +167,8 @@ def desenhar(frame, dentro, fora, zonas, pets=()):
             cv2.fillPoly(camada, [p], COR_ZONA)
             cv2.polylines(img, [p], True, COR_ZONA, esp)
         cv2.addWeighted(camada, 0.15, img, 0.85, 0, img)
-    itens = [(COR_PET, p[:5], p[5]) for p in pets]
+    # pets: cachorro/gato/animal em azul; objeto parado em cinza
+    itens = [(COR_PET if p[5] in ("cachorro", "gato", "animal") else COR_IGNORADA, p[:5], p[5]) for p in pets]
     itens += [(COR_IGNORADA, p, "pessoa") for p in fora] + [(COR_PESSOA, p, "pessoa") for p in dentro]
     for cor, (x1, y1, x2, y2, c), nome in itens:
         cv2.rectangle(img, (x1, y1), (x2, y2), cor, esp + 1)

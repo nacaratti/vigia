@@ -79,12 +79,13 @@ class Telegram:
     def ativo(self) -> bool:
         return self.configurado and not self.desativado
 
-    def enviar_foto(self, evento_id: int, legenda: str, imagem: Path) -> str:
-        """Enfileira; devolve o status inicial do alerta."""
+    def enviar_foto(self, evento_id: int, legenda: str, imagem: Path, silencioso: bool = False,
+                    botoes: list[tuple[str, str]] | None = None) -> str:
+        """Enfileira; devolve o status inicial do alerta. `silencioso`: chega sem som de notificação."""
         if not self.ativo:
             return "desativado"
         try:
-            self._fila.put_nowait((evento_id, legenda, imagem))
+            self._fila.put_nowait((evento_id, legenda, imagem, silencioso, botoes))
             return "pendente"
         except queue.Full:
             log.error("Fila de alertas cheia; alerta do evento %s descartado", evento_id)
@@ -108,13 +109,17 @@ class Telegram:
         n = len(self.chat_ids)
         return True, f"mensagem enviada para {n} destinatário{'s' if n > 1 else ''}"
 
-    def _enviar_foto_para(self, chat_id: str, legenda: str, imagem: Path) -> bool:
+    def _enviar_foto_para(self, chat_id: str, legenda: str, imagem: Path, silencioso: bool = False,
+                          botoes: list[tuple[str, str]] | None = None) -> bool:
+        dados = {"chat_id": chat_id, "caption": legenda, "disable_notification": "true" if silencioso else "false"}
+        if botoes:
+            dados["reply_markup"] = self._teclado(botoes, por_linha=1)
         for tentativa in range(1, 4):
             try:
                 with open(imagem, "rb") as f:
                     r = requests.post(
                         API.format(token=self.token, metodo="sendPhoto"),
-                        data={"chat_id": chat_id, "caption": legenda},
+                        data=dados,
                         files={"photo": f}, timeout=30,
                     )
                 if r.ok:
@@ -130,8 +135,8 @@ class Telegram:
 
     def _loop(self):
         while True:
-            evento_id, legenda, imagem = self._fila.get()
-            ok = [self._enviar_foto_para(c, legenda, imagem) for c in self.chat_ids]
+            evento_id, legenda, imagem, silencioso, botoes = self._fila.get()
+            ok = [self._enviar_foto_para(c, legenda, imagem, silencioso, botoes) for c in self.chat_ids]
             # "enviado" se chegou a pelo menos um destinatário; falhas parciais ficam no log
             status = "enviado" if any(ok) else "falhou"
             if any(ok):

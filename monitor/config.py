@@ -30,6 +30,7 @@ DETECCAO_PADRAO = {
     "filtro_animal": True,     # confere cada "pessoa" com um classificador de animais
     "limite_animal": 0.6,      # descarta a "pessoa" se P(animal) >= este valor
     "movimento_min": 0.3,      # % da imagem que precisa mudar para contar como movimento
+    "filtro_parado": True,     # descarta "pessoas" que não se mexem nada (sacola pendurada, vaso)
 }
 # (tipo, mínimo, máximo) de cada parâmetro numérico de detecção
 LIMITES = {
@@ -43,6 +44,9 @@ LIMITES = {
     "movimento_min": (float, 0.01, 50.0),
     "limite_animal": (float, 0.1, 0.99),
 }
+# O que cada câmera faz ao detectar uma pessoa (a primeira é o padrão).
+# Câmeras que veem a rua: quem passa na calçada não é invasão, então sem sirene.
+ACOES_CAMERA = ["sirene", "alerta", "silencioso", "registro"]
 _HORA = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 # O destino da URL é sempre {host} (o CAM_HOST do .env): impede que alguém edite o modelo
 # pelo painel para mandar usuário/senha do DVR a um servidor de fora.
@@ -132,7 +136,7 @@ def _validar_deteccao(d: dict, parcial: bool) -> dict:
     for chave, valor in d.items():
         if valor is None or valor == "":
             continue
-        if chave in ("filtro_movimento", "filtro_animal"):
+        if chave in ("filtro_movimento", "filtro_animal", "filtro_parado"):
             saida[chave] = bool(valor)
         elif chave == "modelo":
             if not isinstance(valor, str) or not re.match(r"^[\w.-]+\.pt$", valor):
@@ -180,6 +184,20 @@ def _validar_zona(z, onde: str) -> list:
     return pontos
 
 
+MAX_IGNORADOS = 50
+
+
+def _validar_caixa(b, onde: str) -> list:
+    """[x1, y1, x2, y2] em frações da imagem (0-1)."""
+    try:
+        x1, y1, x2, y2 = (round(float(v), 4) for v in b)
+    except (TypeError, ValueError):
+        raise ConfigError(f"{onde}: deve ser [x1, y1, x2, y2]")
+    if not (0 <= x1 < x2 <= 1 and 0 <= y1 < y2 <= 1):
+        raise ConfigError(f"{onde}: coordenadas devem estar entre 0 e 1, com x1 < x2 e y1 < y2")
+    return [x1, y1, x2, y2]
+
+
 def _validar_camera(c: dict, i: int) -> dict:
     if not isinstance(c, dict):
         raise ConfigError(f"cameras[{i}] deve ser um objeto")
@@ -191,7 +209,10 @@ def _validar_camera(c: dict, i: int) -> dict:
         "id": cid,
         "nome": str(c.get("nome") or cid)[:60],
         "ativo": bool(c.get("ativo", True)),
+        "acao": str(c.get("acao") or ACOES_CAMERA[0]),
     }
+    if cam["acao"] not in ACOES_CAMERA:
+        raise ConfigError(f"{onde}: acao deve ser uma de: {', '.join(ACOES_CAMERA)}")
     if c.get("fonte"):
         cam["fonte"] = str(c["fonte"])
     else:
@@ -203,6 +224,10 @@ def _validar_camera(c: dict, i: int) -> dict:
             raise ConfigError(f"{onde}: canal fora da faixa 0–64")
     cam["janelas"] = [_validar_janela(j, f"{onde}, janela {k + 1}") for k, j in enumerate(c.get("janelas") or [])]
     cam["zonas"] = [_validar_zona(z, f"{onde}, zona {k + 1}") for k, z in enumerate(c.get("zonas") or [])]
+    ignorar = c.get("ignorar") or []
+    if not isinstance(ignorar, list) or len(ignorar) > MAX_IGNORADOS:
+        raise ConfigError(f"{onde}: ignorar deve ser uma lista de até {MAX_IGNORADOS} caixas")
+    cam["ignorar"] = [_validar_caixa(b, f"{onde}, local ignorado {k + 1}") for k, b in enumerate(ignorar)]
     det = _validar_deteccao(c.get("deteccao"), parcial=True)
     if det:
         cam["deteccao"] = det
